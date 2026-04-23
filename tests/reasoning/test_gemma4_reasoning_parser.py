@@ -194,3 +194,62 @@ def test_gemma4_reasoning(
     # Test is_reasoning_end
     is_reasoning_end = parser.is_reasoning_end(output_tokens)
     assert is_reasoning_end == param_dict["is_reasoning_end"]
+
+
+# ----------------------------------------------------------------------
+# Regression test for vllm#39468
+# ----------------------------------------------------------------------
+#
+# When the Gemma4 reasoning parser is active together with the gemma4
+# tool parser and enable_thinking=true is passed in chat_template_kwargs,
+# the model is PERMITTED (not COMPELLED) to emit <|channel>...<channel|>.
+# On tool-heavy turns the model may skip thinking entirely and emit
+# <|tool_call>...<tool_call|> as its first output.
+#
+# Pre-fix: is_reasoning_end() returned False for such sequences, which
+# held the tool parser behind the reasoning gate in
+# chat_completion.serving. Tool-call tokens streamed out as literal
+# strings in delta.content instead of being structured into tool_calls.
+#
+# Post-fix: is_reasoning_end() also returns True when <|tool_call>
+# appears in the sequence and no reasoning-channel closer was seen.
+def test_is_reasoning_end_opens_on_tool_call_without_channel(generic_tokenizer):
+    """vllm#39468: tool-call start without any <|channel> must open
+    the reasoning gate so the tool parser can run.
+    """
+    vocab = generic_tokenizer.get_vocab()
+    tool_call_start_id = vocab["<|tool_call>"]
+    start_id = vocab["<|channel>"]
+    end_id = vocab["<channel|>"]
+
+    parser: ReasoningParser = ReasoningParserManager.get_reasoning_parser(
+        parser_name
+    )(generic_tokenizer)
+
+    # Case 1: pure tool-call, no channel ever emitted.
+    # This is the failure reproducer. Pre-fix: False (bug). Post-fix: True.
+    tokens_no_channel = [tool_call_start_id]
+    assert parser.is_reasoning_end(tokens_no_channel) is True, (
+        "tool-call token without any channel must open the reasoning "
+        "gate; otherwise the tool parser is blocked and tool-call "
+        "tokens leak into delta.content (vllm#39468)."
+    )
+
+    # Case 2: some plain content, then a tool-call. Still no channel.
+    # Gate must open so tool parser handles the call.
+    some_tokens = generic_tokenizer.encode("hello ", add_special_tokens=False)
+    assert parser.is_reasoning_end(some_tokens + [tool_call_start_id]) is True
+
+    # Case 3: thinking happened to completion, then a tool call.
+    # Base class already returns True on <channel|>; the fix must not
+    # regress this.
+    tokens_with_completed_channel = [start_id, 42, end_id, tool_call_start_id]
+    assert parser.is_reasoning_end(tokens_with_completed_channel) is True
+
+    # Case 4: thinking is in progress (start seen, no end, no tool call).
+    # Base class returns False; the fix must not change that.
+    tokens_mid_channel = [start_id, 42, 43]
+    assert parser.is_reasoning_end(tokens_mid_channel) is False
+
+    # Case 5: empty sequence. Must remain False.
+    assert parser.is_reasoning_end([]) is False

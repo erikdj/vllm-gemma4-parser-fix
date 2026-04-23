@@ -19,6 +19,12 @@ if TYPE_CHECKING:
 # This prefix must be stripped to expose only the actual reasoning content.
 _THOUGHT_PREFIX = "thought\n"
 
+# Tool-call start token. Matches ``TOOL_CALL_START`` in
+# ``vllm.tool_parsers.gemma4_tool_parser``. Hardcoded here (rather than
+# imported) to avoid a cross-module dependency from reasoning → tool
+# parsers. Kept in sync by convention.
+_TOOL_CALL_START_TOKEN = "<|tool_call>"
+
 
 class Gemma4ReasoningParser(BaseThinkingReasoningParser):
     """
@@ -52,6 +58,14 @@ class Gemma4ReasoningParser(BaseThinkingReasoningParser):
         # skip_special_tokens=True).
         self._reasoning_text: str = ""
         self._prefix_stripped: bool = False
+        # Tool-call start token id. When the model emits this without
+        # ever opening a reasoning channel, the tool parser must be
+        # allowed to run — see ``is_reasoning_end`` below.
+        # Optional: None if vocabulary lacks the token (pre-tool-call
+        # Gemma4 checkpoints).
+        self._tool_call_start_token_id: int | None = self.vocab.get(
+            _TOOL_CALL_START_TOKEN
+        )
 
     @property
     def start_token(self) -> str:
@@ -62,6 +76,36 @@ class Gemma4ReasoningParser(BaseThinkingReasoningParser):
     def end_token(self) -> str:
         """The token that ends reasoning content."""
         return "<channel|>"
+
+    # ------------------------------------------------------------------
+    # Gate logic
+    # ------------------------------------------------------------------
+
+    def is_reasoning_end(self, input_ids: Sequence[int]) -> bool:
+        """True if reasoning has ended for the given token sequence.
+
+        Extends the base parser's behavior (which looks for a
+        ``<channel|>`` closer) with a Gemma4-specific case: when the
+        model emits a ``<|tool_call>`` token *without* having opened a
+        reasoning channel, the thinking phase has been skipped and the
+        tool parser must be allowed to run.
+
+        Without this, the caller (``chat_completion.serving``) holds
+        the tool parser behind ``reasoning_end_arr[i]`` forever, and
+        tool-call tokens leak into ``delta.content`` as literal
+        ``<|tool_call>…<tool_call|>`` strings. Reproducer: pass
+        ``chat_template_kwargs.enable_thinking=true`` to a
+        tool-call-heavy prompt whose next model action is a direct
+        tool call (no CoT prelude). See vllm#39468.
+        """
+        if super().is_reasoning_end(input_ids):
+            return True
+        if self._tool_call_start_token_id is None:
+            return False
+        # Model emitted <|tool_call> without any <|channel>.
+        # Treat this as "reasoning has ended (skipped)" so the tool
+        # parser gate opens on the next dispatch.
+        return self._tool_call_start_token_id in input_ids
 
     # ------------------------------------------------------------------
     # Non-streaming path
